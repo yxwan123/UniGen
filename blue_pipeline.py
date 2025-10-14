@@ -1,8 +1,27 @@
+"""
+UniGen: Coordinated Multi-Agent MLLM Framework for Unity Game Generation
+==========================================================================
+
+This implementation aligns with the four key agents described in Section 3 of the paper:
+1. Planning Agent  → Interprets user intent & generates blueprints.
+2. Generation Agent → Produces Unity C# scripts.
+3. Automation Agent → Builds playable Unity scenes programmatically.
+4. Debugging Agent  → Provides iterative error correction.
+
+Each agent builds upon the structured output of the previous one,
+forming a complete end-to-end pipeline for automated 3D game generation.
+"""
 import os
 import json
 import re
-from gpt_interface import GPT4Bot
+from gpt_interface import GPT4Bot # MLLM backbone (e.g., GPT-4.1)
 
+# =====================================================================
+# Utility Code Templates (Shared Across Agents)
+# =====================================================================
+
+# --- Predefined helper C# scripts (generated automatically) ---
+# Create TagHelper.cs
 TAGHELPER_CODE = '''using UnityEditor;
 using UnityEngine;
 using System.Reflection;
@@ -34,8 +53,7 @@ with open(taghelper_path, "w", encoding="utf-8") as f:
     f.write(TAGHELPER_CODE)
     print(f"TagHelper.cs saved.")
 
-
-# Write UIHelper.cs
+# Create UIHelper.cs
 UIHELPER_CODE = '''using UnityEditor;
 using UnityEngine;
 using UnityEngine.UI;
@@ -263,12 +281,8 @@ with open(reflection_helper_path, "w", encoding="utf-8") as f:
     f.write(REFLECTION_HELPER_CODE)
     print(f"ReflectionHelper.cs saved.")
 
-def legalize_name(name):
-    """Replaces illegal characters in C# variable/Unity GameObject names with underscores."""
-    if not isinstance(name, str):
-        name = str(name)
-    return re.sub(r'[^0-9a-zA-Z_]', '_', name)
 
+# --- Core Type Mapping for C# Fields ---
 FIELD_TYPE_MAP = {
     "GameObject": "GameObject",
     "Transform": "Transform",
@@ -280,7 +294,14 @@ FIELD_TYPE_MAP = {
     "string": "string"
 }
 
+def legalize_name(name):
+    """Replaces illegal characters in C# variable/Unity GameObject names with underscores."""
+    if not isinstance(name, str):
+        name = str(name)
+    return re.sub(r'[^0-9a-zA-Z_]', '_', name)
+
 def generate_field_code(fields: dict):
+    """Generate C# field definitions based on FIELD_TYPE_MAP."""
     lines = []
     for field, ref in fields.items():
         if isinstance(ref, dict):
@@ -299,6 +320,7 @@ def generate_field_code(fields: dict):
     return "\n".join(lines)
 
 def get_required_usings(blueprint):
+    """Extract required C# namespaces based on blueprint features."""
     usings = set(["using UnityEngine;", "using UnityEditor;"])
     ui_types = {"Image", "GraphicRaycaster", "CanvasScaler"}
     event_types = {"EventSystem", "StandaloneInputModule"}
@@ -309,12 +331,23 @@ def get_required_usings(blueprint):
         usings.add("using UnityEngine.EventSystems;")
     return "\n".join(sorted(usings))
 
+
+# =====================================================================
+# 1. PLANNING AGENT
+# =====================================================================
+
 class BlueprintGenerator:
+    """
+    Planning Agent - Blueprint Generator
+    -------------------------------------
+    Converts natural language game requirements into a structured
+    JSON blueprint defining entities, components, and interactions.
+    """
     def __init__(self, bot):
         self.bot = bot
 
     def generate_blueprints(self, asset_info, game_description):
-        # Upgraded prompt, script_fields explicitly specify type (Transform/GameObject/Animator/...)
+        """Generate a structured JSON blueprint from natural language."""
         prompt = (
             "You are a Unity game architecture expert. Based on the following description, generate a JSON array of GameObject blueprints. Each object must include:\n"
             "- name (must be unique)\n"
@@ -370,10 +403,17 @@ class BlueprintGenerator:
 
 
 class DescriptionGenerator:
+    """
+    Planning Agent - Description Generator
+    ---------------------------------------
+    Expands the blueprint with detailed textual logic and flow.
+    Produces high-level design documentation to maintain coherence.
+    """
     def __init__(self, bot):
         self.bot = bot
 
     def generate_script_descriptions(self, game_description, scripts_to_describe):
+        """Create a detailed logic description for each entity."""
         script_list_str = ", ".join(scripts_to_describe)
 
         prompt = (
@@ -399,15 +439,24 @@ class DescriptionGenerator:
             print(f"Raw response:\n{response}")
             return {}
 
+# =====================================================================
+# 2. GENERATION AGENT
+# =====================================================================
 
 class CSharpScriptGenerator:
+    """
+    Generation Agent - C# Script Generator
+    ---------------------------------------
+    Translates structured blueprints into Unity-compatible C# scripts.
+    Applies consistent naming, implementation patterns, and style.
+    """
     def __init__(self, bot):
         self.bot = bot
 
     def generate_script(self, go_name, script_name, description, script_fields, all_script_names):
+        """Generate all required gameplay scripts based on the blueprint."""
         fields_code = generate_field_code(script_fields)
 
-        # New: Create a prompt part with all script names
         all_scripts_prompt = "【All Scripts in the Project】:\n" + ", ".join(all_script_names)
 
         prompt_parts = [
@@ -492,20 +541,22 @@ class CSharpScriptGenerator:
             code += "\n" + "}" * (left - right)
         return code
 
-
-# to sanitize names for C# variables and Unity GameObjects.
-def legalize_name(name):
-    """Replaces illegal characters in C# variable/Unity GameObject names with underscores."""
-    if not isinstance(name, str):
-        name = str(name)
-    return re.sub(r'[^0-9a-zA-Z_]', '_', name)
-
+# =====================================================================
+# 3. AUTOMATION AGENT
+# =====================================================================
 
 class EditorScriptGenerator:
+    """
+    Automation Agent - Unity Editor Script Generator
+    -------------------------------------------------
+    Automates scene construction using generated assets.
+    Uses ReflectionHelper to ensure type-safe field assignments.
+    """
     def __init__(self, bot):
         self.bot = bot
 
     def generate_editor_script(self, blueprint, asset_info):
+        """Create Editor scripts that instantiate GameObjects and attach components."""
         legal_name = legalize_name(blueprint['name'])
         class_name = f"{legal_name}AutoCreator"
         method_name = f"Create{legal_name}GO"
@@ -577,8 +628,89 @@ class EditorScriptGenerator:
             print(f"Error generating editor script for {blueprint['name']}: {e}")
             return ""
 
+def reorder_autoattachall(autoattach_path, gpt_key_path="your_openai_key.txt"):
+    """
+    Reorders or validates AutoAttachAll.cs to ensure correct
+    component linkage after editor script generation.
+    """
+    # 1. Read the original code
+    with open(autoattach_path, "r", encoding="utf-8") as f:
+        code = f.read()
+
+    # 2. Extract all attach function calls (regardless of leading/trailing spaces)
+    call_pattern = re.compile(r'^\s*([A-Za-z0-9_]+AutoCreator\.Create[A-Za-z0-9_]+GO\(\);)', re.MULTILINE)
+    calls = call_pattern.findall(code)
+    if not calls:
+        print("No AutoCreator attach function calls found. Exiting.")
+        return
+
+    # 3. Ask GPT for a suggested order
+    prompt = (
+            "You are a Unity level automation expert. A list of Unity Editor script function calls to create game objects is provided below. These functions must be called in a specific order due to dependencies. For example, a script that references another object must be created after the object it depends on has been instantiated.\n\n"
+            "**Creation Calls:**\n"
+            + "\n".join(calls) +
+            "\n\n"
+            "**Dependency Rules:**\n"
+            "- **UI:** Canvas, UI Manager, WinText, and FailText must be created first to be available for other scripts to reference.\n"
+            "- **Player:** The Player object (JohnLemon) must be created before the Camera, as the Camera will follow the Player.\n"
+            "- **Enemies:** Enemies (Ghost, Gargoyle) can be created independently of the player but must be available if the player's script needs to find them.\n"
+            "- **Level:** The map prefab (`Level`) should be instantiated first to provide a physical space for other objects to be placed within.\n"
+            "- **Event System:** The Event System can be created at any point but is typically created early with the Canvas.\n"
+            "\n"
+            "Please analyze the provided list of creation calls and reorder them to respect these dependency rules. Do not include any extra text, comments, or explanations. Just output the final, corrected list of function calls, with one function call per line."
+    )
+    bot = GPT4Bot(gpt_key_path)
+    gpt_reply = bot.ask(prompt).strip()
+
+    # 4. Parse GPT's output
+    if "The order is already logical" in gpt_reply:
+        print("The order is already logical, no changes needed.")
+        return
+    new_calls = [line.strip() for line in gpt_reply.splitlines() if line.strip() in calls]
+    if not new_calls:
+        print("GPT did not provide a valid order. The original order will be kept.")
+        return
+    # Keep function calls not returned by GPT (e.g., if GPT missed one) and append them to the end
+    rest_calls = [c for c in calls if c not in new_calls]
+    all_calls = new_calls + rest_calls
+
+    # 5. Replace the call order in the AttachAll() function
+    def replace_attachall_block(code, call_list):
+        pattern = re.compile(
+            r'public\s+static\s+void\s+AttachAll\s*\(\)\s*\{(.*?)(Debug\.Log\([^)]+\);)', re.DOTALL
+        )
+        m = pattern.search(code)
+        if not m:
+            print("Could not find the AttachAll method body.")
+            return code
+        before = m.group(1)
+        debug_log = m.group(2)
+        # Replace all attach calls (keep indentation)
+        new_block = '\n'
+        for c in call_list:
+            new_block += f'        {c}\n'
+        new_block += f'        {debug_log}\n'
+        new_code = code[:m.start(1)] + new_block + code[m.end(2):]
+        return new_code
+
+    new_code = replace_attachall_block(code, all_calls)
+
+    # 6. Write back to file
+    with open(autoattach_path, "w", encoding="utf-8") as f:
+        f.write(new_code)
+    print(f"✅ AutoAttachAll.cs has been automatically reordered and saved based on GPT's suggestion!")
+
+# =====================================================================
+# 4. DEBUGGING AGENT
+# =====================================================================
 
 class DebugBot:
+    """
+    Debugging Agent - Conversational Error Correction
+    --------------------------------------------------
+    Iteratively detects and fixes code inconsistencies across scripts.
+    Performs synchronized updates to maintain inter-script integrity.
+    """
     def __init__(self, bot):
         self.bot = bot
 
@@ -647,191 +779,8 @@ class DebugBot:
         if not success:
             print("⚠️ Failed to parse LLM output. Please check the prompt or LLM response format.")
 
-
-
-def run_full_pipeline():
-    bot = GPT4Bot("your_openai_key.txt")
-    asset_info = {
-        "models": [],
-        "map":""
-    }
-    game_description = (
-        "You are a Unity game development expert. Please generate a complete GameObject blueprint for a minimalist 3D obstacle course coin collection game. The creation method, components, scripts, and dependencies for each GameObject must be clearly defined.\n"
-        "Requirements:\n"
-        "1. All GameObjects must be created using Unity's basic primitive shapes (e.g., Sphere, Cube, Plane).\n"
-        "2. The scene must contain the following objects:\n"
-        "  - 🎥 main_camera: automatically follows the ball from a third-person perspective behind the ball.\n"
-        "  - ⚽ ball:\n"
-        "    - Press 'W' to move forward at constant speed.\n"
-        "    - Press 'S' to move backward at constant speed.\n"
-        "    - Press 'A' to move left at constant speed.\n"
-        "    - Press 'D' to move right at constant speed.\n"
-        "    - Collides with coin makes coin disappear.\n"
-        "    - Falls off platform triggers game over.\n"
-        "  - 💰 coin: multiple spinning coins (cubes tilted at angle) that rotate slowly on multiple axes.\n"
-        "  - 🟦 plane: a square platform serving as the game area for ball movement and coin placement.\n"
-        "3. Interaction Requirements:\n"
-        "  - ⚽ ball movement controls (W/A/S/D) at constant speed.\n"
-        "  - 💥 ball collides with coin: coin disappears and is collected.\n"
-        "  - 📉 ball falls off platform: Game over.\n"
-        "  - ✅ all coins collected: Game won.\n"
-        "  - 🎥 main_camera follows ball's movement continuously.\n"
-        "4. UI Requirements:\n"
-        "  - Display WinText when all coins are collected.\n"
-        "  - Display FailText when ball falls off platform.\n"
-        "5. Each GameObject must clearly specify: name, create_type, asset_path, primitive_type, position, rotation, scale, tag, layer, components, scripts, script_fields.\n"
-        "6. Automatically add Canvas, EventSystem, and UI components.\n"
-    )
-
-    # 1. Generate blueprints
-    blueprint_gen = BlueprintGenerator(bot)
-    blueprints = blueprint_gen.generate_blueprints(asset_info, game_description)
-    blueprints = [bp for bp in blueprints if bp['name'].lower() not in {"wintext", "failtext", "uimanager"}]
-    with open("gameobject_blueprints.json", "w", encoding="utf-8") as f:
-        json.dump(blueprints, f, indent=2, ensure_ascii=False)
-    print(f"✅ GameObject blueprints saved ({len(blueprints)} items)")
-
-    # 2. Generate detailed script descriptions
-    scripts_to_describe = [script for bp in blueprints for script in bp.get("scripts", [])]
-    desc_gen = DescriptionGenerator(bot)
-    script_descriptions = desc_gen.generate_script_descriptions(game_description, scripts_to_describe)
-    print(f"✅ Generated detailed script descriptions.")
-
-    # 3. Generate C# scripts
-    # Get a list of all script names to be generated
-    all_scripts_to_generate = []
-    for bp in blueprints:
-        all_scripts_to_generate.extend(bp.get("scripts", []))
-    script_dir = "UnityProject/Assets/Scripts"
-    os.makedirs(script_dir, exist_ok=True)
-    csharp_script_gen = CSharpScriptGenerator(bot)
-    for bp in blueprints:
-        for script in bp.get("scripts", []):
-            description = script_descriptions.get(script, "No detailed description found.")
-            # MODIFICATION: Pass the new 'all_scripts_to_generate' list to the function
-            code = csharp_script_gen.generate_script(
-                bp['name'],
-                script,
-                description,
-                bp.get("script_fields", {}).get(script, {}),
-                all_scripts_to_generate  # <-- Add this parameter here
-            )
-            with open(os.path.join(script_dir, f"{script}.cs"), "w", encoding="utf-8") as f:
-                f.write(code)
-            print(f"✅ Script generated: {script}.cs")
-    # 4. Generate Editor scripts (each GameObject in a separate .cs file)
-    editor_dir = "UnityProject/Assets/Editor"
-    os.makedirs(editor_dir, exist_ok=True)
-    entry_methods = [
-        "        UIManagerAutoCreator.CreateUIManagerGO();"
-    ]
-    editor_script_gen = EditorScriptGenerator(bot)
-    for bp in blueprints:
-        # Skip WinText/FailText/Canvas/UIManager, use the manually written templates directly
-        if bp['name'].lower() in {"wintext", "failtext", "canvas", "uimanager"}:
-            continue
-        legal_name = legalize_name(bp['name'])
-        class_name = f"{legal_name}AutoCreator"
-        method_name = f"Create{legal_name}GO"
-        cs_code = editor_script_gen.generate_editor_script(bp, asset_info)  # Use the new bot-driven generator
-        cs_filename = f"{class_name}.cs"
-        with open(os.path.join(editor_dir, cs_filename), "w", encoding="utf-8") as f:
-            f.write(cs_code)
-        print(f"✅ Editor script generated: {cs_filename}")
-        entry_methods.append(f"        {class_name}.{method_name}();")
-
-    # 5. Generate a unified entry point
-    autoattach_code = f"""using UnityEditor;
-        using UnityEngine;
-        using UnityEditor.SceneManagement;
-
-        public static class AutoAttachAll
-        {{
-            [MenuItem("Tools/Auto Attach/All")]
-            public static void AttachAll()
-            {{
-                EditorSceneManager.NewScene(NewSceneSetup.DefaultGameObjects);
-        {chr(10).join(entry_methods)}
-                Debug.Log("✅ All GameObjects and components have been created and attached.");
-            }}
-        }}
-        """
-    with open(os.path.join(editor_dir, "AutoAttachAll.cs"), "w", encoding="utf-8") as f:
-        f.write(autoattach_code)
-    print("✅ Unified Editor auto-attach script generated: AutoAttachAll.cs")
-
-
-def reorder_autoattachall(autoattach_path, gpt_key_path="your_openai_key.txt"):
-    # 1. Read the original code
-    with open(autoattach_path, "r", encoding="utf-8") as f:
-        code = f.read()
-
-    # 2. Extract all attach function calls (regardless of leading/trailing spaces)
-    call_pattern = re.compile(r'^\s*([A-Za-z0-9_]+AutoCreator\.Create[A-Za-z0-9_]+GO\(\);)', re.MULTILINE)
-    calls = call_pattern.findall(code)
-    if not calls:
-        print("No AutoCreator attach function calls found. Exiting.")
-        return
-
-    # 3. Ask GPT for a suggested order
-    prompt = (
-            "You are a Unity level automation expert. A list of Unity Editor script function calls to create game objects is provided below. These functions must be called in a specific order due to dependencies. For example, a script that references another object must be created after the object it depends on has been instantiated.\n\n"
-            "**Creation Calls:**\n"
-            + "\n".join(calls) +
-            "\n\n"
-            "**Dependency Rules:**\n"
-            "- **UI:** Canvas, UI Manager, WinText, and FailText must be created first to be available for other scripts to reference.\n"
-            "- **Player:** The Player object (JohnLemon) must be created before the Camera, as the Camera will follow the Player.\n"
-            "- **Enemies:** Enemies (Ghost, Gargoyle) can be created independently of the player but must be available if the player's script needs to find them.\n"
-            "- **Level:** The map prefab (`Level`) should be instantiated first to provide a physical space for other objects to be placed within.\n"
-            "- **Event System:** The Event System can be created at any point but is typically created early with the Canvas.\n"
-            "\n"
-            "Please analyze the provided list of creation calls and reorder them to respect these dependency rules. Do not include any extra text, comments, or explanations. Just output the final, corrected list of function calls, with one function call per line."
-    )
-    bot = GPT4Bot(gpt_key_path)
-    gpt_reply = bot.ask(prompt).strip()
-
-    # 4. Parse GPT's output
-    if "The order is already logical" in gpt_reply:
-        print("The order is already logical, no changes needed.")
-        return
-    new_calls = [line.strip() for line in gpt_reply.splitlines() if line.strip() in calls]
-    if not new_calls:
-        print("GPT did not provide a valid order. The original order will be kept.")
-        return
-    # Keep function calls not returned by GPT (e.g., if GPT missed one) and append them to the end
-    rest_calls = [c for c in calls if c not in new_calls]
-    all_calls = new_calls + rest_calls
-
-    # 5. Replace the call order in the AttachAll() function
-    def replace_attachall_block(code, call_list):
-        pattern = re.compile(
-            r'public\s+static\s+void\s+AttachAll\s*\(\)\s*\{(.*?)(Debug\.Log\([^)]+\);)', re.DOTALL
-        )
-        m = pattern.search(code)
-        if not m:
-            print("Could not find the AttachAll method body.")
-            return code
-        before = m.group(1)
-        debug_log = m.group(2)
-        # Replace all attach calls (keep indentation)
-        new_block = '\n'
-        for c in call_list:
-            new_block += f'        {c}\n'
-        new_block += f'        {debug_log}\n'
-        new_code = code[:m.start(1)] + new_block + code[m.end(2):]
-        return new_code
-
-    new_code = replace_attachall_block(code, all_calls)
-
-    # 6. Write back to file
-    with open(autoattach_path, "w", encoding="utf-8") as f:
-        f.write(new_code)
-    print(f"✅ AutoAttachAll.cs has been automatically reordered and saved based on GPT's suggestion!")
-
-
-
 def run_debug_bot_multi():
+    """Runs multi-file coordinated debugging session."""
     bot = GPT4Bot("your_openai_key.txt")
     debug_bot = DebugBot(bot)
     print(
@@ -873,11 +822,148 @@ def run_debug_bot_multi():
         if cont.lower() != "y":
             break
 
+# =====================================================================
+# 5. MAIN PIPELINE (End-to-End Execution)
+# =====================================================================
+
+def run_full_pipeline():
+    """Executes the full UniGen pipeline from planning to debugging."""
+    bot = GPT4Bot("your_openai_key.txt")
+
+    # --- Planning Stage ---
+    asset_info = {
+        "models": [
+            "Assets/UnityTechnologies/3DBeginnerTutorial/Art/Models/Characters/JohnLemon.fbx",
+            "Assets/UnityTechnologies/3DBeginnerTutorial/Art/Models/Characters/Ghost.fbx",
+            "Assets/UnityTechnologies/3DBeginnerTutorial/Art/Models/Characters/Gargoyle.fbx"
+        ],
+        "map": "Assets/UnityTechnologies/3DBeginnerTutorial/Prefabs/Level.prefab"
+    }
+
+    game_description = (
+        "You are a Unity game development expert. Please generate a complete GameObject blueprint for a minimalist 3D obstacle course game. The creation method, components, scripts, and dependencies for each GameObject must be clearly defined.\n"
+        "Requirements:\n"
+        "1. All GameObjects must be created using Unity's basic Primitive shapes (e.g., Sphere, Cube, Plane).\n"
+        "2. The scene must contain the following objects:\n"
+        "  - 🗺️️ map: a prefabricated level.\n"
+        "  - 📷 main camera: automatically follows the JohnLemon.\n"
+        "  - 🕹️ JohnLemon:\n"
+        "    - Press 'w' to move forward.\n"
+        "    - Press 's' to move backward.\n"
+        "    - Press 'a' to turn left and move forward.\n"
+        "    - Press 'd' to turn right and move forward.\n"
+        "    - Collides with the endpoint cube trigger game won.\n"
+        "    - Collides with Ghost trigger game over.\n"
+        "    - Scanned by Gargoyle trigger game over.\n"
+        "    - **Set the `IsWalking` Bool parameter to control the idle/walking animation.**\n"
+        "  - 👻 Ghost:\n"
+        "    - Patrols the map back and forth along a fixed route.\n"
+        "    - Always faces forward.\n"
+        "    - Collides with JohnLemon trigger game over.\n"
+        "  - 🗿 Gargoyle:\n"
+        "    - Scans the map with a 90-degree angle sweep.\n"
+        "    - Scanning JohnLemon trigger game over.\n"
+        "3. Interaction Requirements:\n"
+        "- 🚫 JohnLemon collides with Ghost: Game over.\n"
+        "- 👁️ JohnLemon is detected by Gargoyle's scan: Game over.\n"
+        "- ✅ JohnLemon collides with the endpoint cube: Game won.\n"
+        "- 🖼️ UI:\n"
+        "    - Display WinText on victory.\n"
+        "    - Display FailText on failure.\n"
+    )
+
+    # 1. Generate blueprints
+    blueprint_gen = BlueprintGenerator(bot)
+    blueprints = blueprint_gen.generate_blueprints(asset_info, game_description)
+    blueprints = [bp for bp in blueprints if bp['name'].lower() not in {"wintext", "failtext", "uimanager"}]
+    with open("gameobject_blueprints.json", "w", encoding="utf-8") as f:
+        json.dump(blueprints, f, indent=2, ensure_ascii=False)
+    print(f"✅ GameObject blueprints saved ({len(blueprints)} items)")
+
+    # 2. Generate detailed script descriptions
+    scripts_to_describe = [script for bp in blueprints for script in bp.get("scripts", [])]
+    desc_gen = DescriptionGenerator(bot)
+    script_descriptions = desc_gen.generate_script_descriptions(game_description, scripts_to_describe)
+    print(f"✅ Generated detailed script descriptions.")
+
+    # --- Generation Stage ---
+    # 3. Generate C# scripts
+    # Get a list of all script names to be generated
+    all_scripts_to_generate = []
+    for bp in blueprints:
+        all_scripts_to_generate.extend(bp.get("scripts", []))
+    script_dir = "UnityProject/Assets/Scripts"
+    os.makedirs(script_dir, exist_ok=True)
+    csharp_script_gen = CSharpScriptGenerator(bot)
+    for bp in blueprints:
+        for script in bp.get("scripts", []):
+            description = script_descriptions.get(script, "No detailed description found.")
+            # MODIFICATION: Pass the new 'all_scripts_to_generate' list to the function
+            code = csharp_script_gen.generate_script(
+                bp['name'],
+                script,
+                description,
+                bp.get("script_fields", {}).get(script, {}),
+                all_scripts_to_generate  # <-- Add this parameter here
+            )
+            with open(os.path.join(script_dir, f"{script}.cs"), "w", encoding="utf-8") as f:
+                f.write(code)
+            print(f"✅ Script generated: {script}.cs")
+
+    # --- Automation Stage ---
+    # 4. Generate Editor scripts (each GameObject in a separate .cs file)
+    editor_dir = "UnityProject/Assets/Editor"
+    os.makedirs(editor_dir, exist_ok=True)
+    entry_methods = [
+        "        UIManagerAutoCreator.CreateUIManagerGO();"
+    ]
+    editor_script_gen = EditorScriptGenerator(bot)
+    for bp in blueprints:
+        # Skip WinText/FailText/Canvas/UIManager, use the manually written templates directly
+        if bp['name'].lower() in {"wintext", "failtext", "canvas", "uimanager"}:
+            continue
+        legal_name = legalize_name(bp['name'])
+        class_name = f"{legal_name}AutoCreator"
+        method_name = f"Create{legal_name}GO"
+        cs_code = editor_script_gen.generate_editor_script(bp, asset_info)  # Use the new bot-driven generator
+        cs_filename = f"{class_name}.cs"
+        with open(os.path.join(editor_dir, cs_filename), "w", encoding="utf-8") as f:
+            f.write(cs_code)
+        print(f"✅ Editor script generated: {cs_filename}")
+        entry_methods.append(f"        {class_name}.{method_name}();")
+
+    # 5. Generate a unified entry point
+    autoattach_code = f"""using UnityEditor;
+        using UnityEngine;
+        using UnityEditor.SceneManagement;
+
+        public static class AutoAttachAll
+        {{
+            [MenuItem("Tools/Auto Attach/All")]
+            public static void AttachAll()
+            {{
+                EditorSceneManager.NewScene(NewSceneSetup.DefaultGameObjects);
+        {chr(10).join(entry_methods)}
+                Debug.Log("✅ All GameObjects and components have been created and attached.");
+            }}
+        }}
+        """
+    with open(os.path.join(editor_dir, "AutoAttachAll.cs"), "w", encoding="utf-8") as f:
+        f.write(autoattach_code)
+    print("✅ Unified Editor auto-attach script generated: AutoAttachAll.cs")
+
+# =====================================================================
+# Entry Point
+# =====================================================================
 
 if __name__ == "__main__":
+    # --- Planning Stage ---
+    # --- Generation Stage ---
+    # --- Automation Stage ---
     run_full_pipeline()
     reorder_autoattachall(
         autoattach_path="UnityProject/Assets/Editor/AutoAttachAll.cs",
         gpt_key_path="your_openai_key.txt"
     )
+    # --- Debugging Stage ---
     run_debug_bot_multi()
